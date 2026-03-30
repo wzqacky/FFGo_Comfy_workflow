@@ -1,14 +1,6 @@
 """
 FFGo Frame Compositor
 ---------------------
-Constructs the structured first-frame composite required by the FFGo inference
-strategy (arXiv 2511.15700).
-
-FFGo insight: Wan-I2V treats the first frame as a "conceptual memory buffer".
-By tiling multiple reference images (subjects + optional background) into the
-first frame and conditioning on a learned <transition> text token, the model
-draws visual identities from that composite when generating the video.
-
 Layout produced by this node:
   ┌──────────┬──────────┬──────────┬──────────────────────────┐
   │          │          │          │                          │
@@ -16,12 +8,11 @@ Layout produced by this node:
   │          │          │          │                          │
   └──────────┴──────────┴──────────┴──────────────────────────┘
 
-- Subjects always occupy the LEFT portion of the canvas.
+- Subjects always occupy the LEFT portion of the canvas (supported up to 4).
 - The optional background tile is placed on the RIGHT (or LEFT via the
   `background_position` parameter).
-- Every tile is centre-cropped and rescaled to fill its column exactly,
-  so there are no letterbox bars.
-- The canvas is always exactly `canvas_width × canvas_height` pixels.
+- Every tile is centre-cropped and rescaled to fill its column exactly.
+- The canvas is always exactly `canvas_width * canvas_height` pixels.
 """
 
 import torch
@@ -37,7 +28,7 @@ class FFGoFrameCompositor(io.ComfyNode):
     single first-frame composite at the target Wan-I2V resolution.
 
     Inputs:
-        canvas_width / canvas_height  Target video resolution (e.g. 1280 × 720).
+        canvas_width / canvas_height  Target video resolution (e.g. 1280 * 720).
         subject_1 … subject_4         Foreground subject reference images
                                       (subject_1 is required; the rest are optional).
         background                    Optional background scene reference.

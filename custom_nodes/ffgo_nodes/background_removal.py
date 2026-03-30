@@ -4,10 +4,6 @@ FFGo Background Remover
 Removes the background from a reference image using rembg (U²-Net / IS-Net).
 Produces a clean foreground image and an alpha mask, both ready to feed into
 the FFGo Frame Compositor.
-
-Dependency:
-    pip install rembg onnxruntime          # CPU inference
-    pip install rembg onnxruntime-gpu      # GPU inference (optional)
 """
 
 import torch

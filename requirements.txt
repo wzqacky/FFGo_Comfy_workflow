@@ -1,0 +1,2 @@
+# Object cutouts in FFGo Background Remover, with CPU ONNX Runtime.
+rembg[cpu]

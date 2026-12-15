@@ -1,47 +1,16 @@
-"""
-FFGo Frame Compositor
----------------------
-Layout produced by this node:
-  ┌──────────┬──────────┬──────────┬──────────────────────────┐
-  │          │          │          │                          │
-  │ subject1 │ subject2 │ subject3 │        background        │
-  │          │          │          │                          │
-  └──────────┴──────────┴──────────┴──────────────────────────┘
-
-- Subjects always occupy the LEFT portion of the canvas (supported up to 4).
-- The optional background tile is placed on the RIGHT (or LEFT via the
-  `background_position` parameter).
-- Every tile is centre-cropped and rescaled to fill its column exactly.
-- The canvas is always exactly `canvas_width * canvas_height` pixels.
+"""Arrange FFGo references on a white canvas for Wan image-to-video.
+- Objects on the left half of the canva, max. supporting 4 (2x2)
+- Main entity (background) on the right half of the canva.
 """
 
 import torch
-import comfy.utils
 
-from comfy_api.latest import ComfyExtension, io
-from typing import Optional
+import comfy.utils
+from comfy_api.latest import io
 
 
 class FFGoFrameCompositor(io.ComfyNode):
-    """
-    Tile up to 4 subject reference images (and an optional background) into a
-    single first-frame composite at the target Wan-I2V resolution.
-
-    Inputs:
-        canvas_width / canvas_height  Target video resolution (e.g. 1280 * 720).
-        subject_1 … subject_4         Foreground subject reference images
-                                      (subject_1 is required; the rest are optional).
-        background                    Optional background scene reference.
-        background_position           Place the background tile on the "left" or
-                                      "right" side of the subject strip.
-        subject_width_fraction        Fraction of canvas_width given to the subject
-                                      strip when a background tile is present.
-                                      Ignored when no background is connected.
-
-    Output:
-        composite_frame               Single IMAGE tensor [1, H, W, 3] ready to
-                                      feed into WanImageToVideo's `start_image`.
-    """
+    """Stack object references on the left and place the main entity on the right."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -50,184 +19,84 @@ class FFGoFrameCompositor(io.ComfyNode):
             display_name="FFGo Frame Compositor",
             category="ffgo",
             description=(
-                "Constructs the FFGo tiled first-frame composite. "
-                "Connect up to 4 background-removed subject images and an optional "
-                "background scene, then wire the output to WanImageToVideo's "
-                "start_image input. Append <transition> to your positive prompt."
+                "Fits up to four object references in a vertical stack, with the optional "
+                "main entity on the right. Connect the composite to WanImageToVideo's start_image."
             ),
             inputs=[
-                io.Int.Input(
-                    "canvas_width",
-                    default=1280,
-                    min=256,
-                    max=4096,
-                    step=16,
-                    tooltip="Target video width — must match WanImageToVideo's width.",
-                ),
-                io.Int.Input(
-                    "canvas_height",
-                    default=720,
-                    min=256,
-                    max=4096,
-                    step=16,
-                    tooltip="Target video height — must match WanImageToVideo's height.",
-                ),
-                io.Image.Input(
-                    "subject_1",
-                    tooltip="Primary foreground subject reference (required).",
-                ),
-                io.Image.Input(
-                    "subject_2",
-                    optional=True,
-                    tooltip="Second foreground subject reference (optional).",
-                ),
-                io.Image.Input(
-                    "subject_3",
-                    optional=True,
-                    tooltip="Third foreground subject reference (optional).",
-                ),
-                io.Image.Input(
-                    "subject_4",
-                    optional=True,
-                    tooltip="Fourth foreground subject reference (optional).",
-                ),
-                io.Image.Input(
-                    "background",
-                    optional=True,
-                    tooltip=(
-                        "Background scene reference (optional). "
-                        "Gives the model a scene context to work within."
-                    ),
-                ),
-                io.Combo.Input(
-                    "background_position",
-                    options=["right", "left"],
-                    default="right",
-                    tooltip="Side of the canvas where the background tile is placed.",
-                ),
+                io.Int.Input("canvas_width", default=1280, min=256, max=4096, step=16),
+                io.Int.Input("canvas_height", default=720, min=256, max=4096, step=16),
+                io.Image.Input("object_1"),
+                io.Image.Input("object_2", optional=True),
+                io.Image.Input("object_3", optional=True),
+                io.Image.Input("object_4", optional=True),
+                io.Image.Input("main_entity", optional=True),
                 io.Float.Input(
-                    "subject_width_fraction",
-                    default=0.5,
-                    min=0.1,
-                    max=0.9,
-                    step=0.05,
-                    tooltip=(
-                        "Fraction of the canvas width reserved for the subject strip "
-                        "when a background tile is present. E.g. 0.5 = subjects get "
-                        "the left half, background gets the right half."
-                    ),
+                    "object_width_fraction", default=0.5, min=0.1, max=0.9, step=0.05,
+                    tooltip="Fraction of the canvas reserved for the object stack when a main entity is connected.",
                 ),
             ],
-            outputs=[
-                io.Image.Output(display_name="composite_frame"),
-            ],
+            outputs=[io.Image.Output(display_name="composite_frame")],
         )
 
-    # ------------------------------------------------------------------ #
-    # Helpers                                                              #
-    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _place(
+        canvas: torch.Tensor,
+        image: torch.Tensor,
+        left: int,
+        top: int,
+        width: int,
+        height: int,
+        padding: int = 2,
+    ) -> None:
+        image = image[:1].float()
+        if image.shape[-1] == 4:
+            alpha = image[..., 3:4]
+            image = image[..., :3] * alpha + (1.0 - alpha)
 
-    @classmethod
-    def _resize_fill(
-        cls,
-        img: torch.Tensor,   # [B, H, W, C] float32
-        target_w: int,
-        target_h: int,
-    ) -> torch.Tensor:
-        """
-        Centre-crop then rescale `img` to exactly (target_w × target_h).
-        Uses comfy.utils.common_upscale which expects [B, C, H, W] format.
-        """
-        # [B, H, W, C] → [B, C, H, W]
-        x = img.movedim(-1, 1).float()
-        x = comfy.utils.common_upscale(x, target_w, target_h, "lanczos", "center")
-        # [B, C, H, W] → [B, H, W, C]
-        return x.movedim(1, -1)
-
-    @classmethod
-    def _distribute_widths(cls, total: int, n: int) -> list[int]:
-        """
-        Divide `total` pixels into `n` integer widths that sum to exactly `total`.
-        Each share is as equal as possible; any remainder goes to the last tile.
-        """
-        base = total // n
-        widths = [base] * n
-        widths[-1] = total - base * (n - 1)
-        return widths
-
-    # ------------------------------------------------------------------ #
-    # Main execution                                                        #
-    # ------------------------------------------------------------------ #
+        image_height, image_width = image.shape[1:3]
+        scale = min(width / image_width, (height - 2 * padding) / image_height)
+        fitted_width = max(1, round(image_width * scale))
+        fitted_height = max(1, round(image_height * scale))
+        fitted = comfy.utils.common_upscale(
+            image.movedim(-1, 1), fitted_width, fitted_height, "lanczos", "disabled",
+        ).movedim(1, -1)
+        x = left + (width - fitted_width) // 2 # x = left
+        y = top + (height - fitted_height) // 2 # y = top + padding
+        canvas[:, y:y + fitted_height, x:x + fitted_width] = fitted.to(canvas)
 
     @classmethod
     def execute(
         cls,
         canvas_width: int,
         canvas_height: int,
-        subject_1: torch.Tensor,
-        subject_2: Optional[torch.Tensor] = None,
-        subject_3: Optional[torch.Tensor] = None,
-        subject_4: Optional[torch.Tensor] = None,
-        background: Optional[torch.Tensor] = None,
-        background_position: str = "right",
-        subject_width_fraction: float = 0.5,
+        object_1: torch.Tensor,
+        object_2: torch.Tensor | None = None,
+        object_3: torch.Tensor | None = None,
+        object_4: torch.Tensor | None = None,
+        main_entity: torch.Tensor | None = None,
+        object_width_fraction: float = 0.5,
     ) -> io.NodeOutput:
+        objects = [image for image in (object_1, object_2, object_3, object_4) if image is not None]
+        object_width = canvas_width
+        if main_entity is not None:
+            object_width = round(canvas_width * object_width_fraction)
 
-        subjects = [s for s in [subject_1, subject_2, subject_3, subject_4]
-                    if s is not None]
-        has_bg = background is not None
+        canvas = object_1.new_ones((1, canvas_height, canvas_width, 3), dtype=torch.float32)
 
-        # ---------------------------------------------------------------- #
-        # 1.  Compute pixel widths for each tile                            #
-        # ---------------------------------------------------------------- #
-        if has_bg:
-            # Subject strip width and background tile width are complementary.
-            subj_strip_w = max(16, round(canvas_width * subject_width_fraction))
-            # Snap both to multiples of 8 (friendly for VAE encoding downstream).
-            subj_strip_w = (subj_strip_w // 8) * 8
-            bg_tile_w = canvas_width - subj_strip_w
-            bg_tile_w = max(16, (bg_tile_w // 8) * 8)
-            # Correct any rounding drift in total width.
-            subj_strip_w = canvas_width - bg_tile_w
+        col = max(1, len(objects) // 2)
+        row = len(objects) // col
+        
+        for i in range(row):
+            for j in range(col):
+                top = i * canvas_height // row
+                bottom = (i + 1) * canvas_height // row
+                left = j * object_width // col
+                right = (j + 1) * object_width // col
+                image = objects[i * col + j]
+                cls._place(canvas, image, left, top, right - left, bottom - top, padding=2)
 
-            subj_widths = cls._distribute_widths(subj_strip_w, len(subjects))
-        else:
-            bg_tile_w    = 0
-            subj_widths  = cls._distribute_widths(canvas_width, len(subjects))
+        if main_entity is not None:
+            cls._place(canvas, main_entity, object_width, 0, canvas_width - object_width,
+                       canvas_height, padding=2)
 
-        # ---------------------------------------------------------------- #
-        # 2.  Resize each tile                                              #
-        # ---------------------------------------------------------------- #
-        subject_tiles = [
-            cls._resize_fill(s[:1], w, canvas_height)
-            for s, w in zip(subjects, subj_widths)
-        ]  # each: [1, H, tile_w, 3]
-
-        # ---------------------------------------------------------------- #
-        # 3.  Assemble the canvas                                           #
-        # ---------------------------------------------------------------- #
-        subject_strip = torch.cat(subject_tiles, dim=2)   # [1, H, subj_strip_w, 3]
-
-        if has_bg:
-            bg_tile = cls._resize_fill(background[:1], bg_tile_w, canvas_height)
-            if background_position == "left":
-                composite = torch.cat([bg_tile, subject_strip], dim=2)
-            else:  # "right"
-                composite = torch.cat([subject_strip, bg_tile], dim=2)
-        else:
-            composite = subject_strip
-
-        # Safety clamp after any interpolation
-        composite = composite.clamp(0.0, 1.0)
-
-        # Final sanity check — should never be wrong, but better to know early.
-        assert composite.shape[2] == canvas_width, (
-            f"Compositor width mismatch: expected {canvas_width}, "
-            f"got {composite.shape[2]}"
-        )
-        assert composite.shape[1] == canvas_height, (
-            f"Compositor height mismatch: expected {canvas_height}, "
-            f"got {composite.shape[1]}"
-        )
-
-        return io.NodeOutput(composite)  # [1, H, W, 3]
+        return io.NodeOutput(canvas)
